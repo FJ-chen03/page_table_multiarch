@@ -1,3 +1,50 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 0e41082..8ab18bc 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -147,6 +147,20 @@ dependencies = [
+  "axstd",
+ ]
+ 
++[[package]]
++name = "arceos-ptlab"
++version = "0.1.0"
++dependencies = [
++ "axconfig",
++ "axhal",
++ "axmm",
++ "axstd",
++ "memory_addr",
++ "page_table_entry",
++ "page_table_multiarch",
++ "riscv",
++]
++
+ [[package]]
+ name = "arceos-shell"
+ version = "0.1.0"
+@@ -1725,9 +1739,7 @@ checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
+ 
+ [[package]]
+ name = "page_table_entry"
+-version = "0.6.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8e9a63b9b86d32f64c3874a90936939281d045ef1751d0aca3d82d5e4e06b2ef"
++version = "0.6.2"
+ dependencies = [
+  "aarch64-cpu",
+  "bitflags 2.11.1",
+@@ -1737,9 +1749,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "page_table_multiarch"
+-version = "0.6.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "42c5b75d5d9bdbee44c827b0dd2766fa3d478a76b9c6735419228089d1b24536"
++version = "0.6.2"
+ dependencies = [
+  "arrayvec",
+  "bitmaps",
 diff --git a/Cargo.toml b/Cargo.toml
 index 650f618..bdb1757 100644
 --- a/Cargo.toml
@@ -39,10 +86,10 @@ index 0000000..c653732
 +riscv = { version = "0.16", default-features = false }
 diff --git a/examples/ptlab/src/main.rs b/examples/ptlab/src/main.rs
 new file mode 100644
-index 0000000..1aa2468
+index 0000000..190479a
 --- /dev/null
 +++ b/examples/ptlab/src/main.rs
-@@ -0,0 +1,324 @@
+@@ -0,0 +1,361 @@
 +#![no_std]
 +#![no_main]
 +
@@ -355,13 +402,50 @@ index 0000000..1aa2468
 +        );
 +    }
 +
++    // 3. M3.3: Compare custom per-cursor flush thresholds (16, 32, 64) on 48 contiguous pages.
++    let base = VirtAddr::from_usize(0x0200_0000);
++    let size = 48 * PAGE_SIZE_4K;
++    for &threshold in &[16usize, 32, 64] {
++        reset_flush_counters();
++        let t2 = axhal::time::monotonic_time_nanos();
++        {
++            let mut cursor = pt.cursor_with_flush_threshold(threshold);
++            cursor
++                .map_region(
++                    base,
++                    |va| PhysAddr::from_usize(0x8300_0000 + (va.as_usize() - base.as_usize())),
++                    size,
++                    rw,
++                    false,
++                )
++                .unwrap();
++        }
++        let map_single = SINGLE_FLUSHES.load(Ordering::Relaxed);
++        let map_full = FULL_FLUSHES.load(Ordering::Relaxed);
++        reset_flush_counters();
++        {
++            let mut cursor = pt.cursor_with_flush_threshold(threshold);
++            cursor.unmap_region(base, size).unwrap();
++        }
++        let dt_thresh = axhal::time::monotonic_time_nanos() - t2;
++        println!(
++            "[PTLAB] tlb_threshold_sweep(pages=48,threshold={}): map(single={},full={}) unmap(single={},full={}) total_ns={}",
++            threshold,
++            map_single,
++            map_full,
++            SINGLE_FLUSHES.load(Ordering::Relaxed),
++            FULL_FLUSHES.load(Ordering::Relaxed),
++            dt_thresh
++        );
++    }
++
 +    drop(pt);
 +    assert_eq!(LIVE_FRAMES.load(Ordering::Relaxed), 0);
 +}
 +
 +#[unsafe(no_mangle)]
 +fn main() {
-+    println!("[PTLAB] === ArceOS RISC-V64 Sv39 PageTable System Test (baseline) ===");
++    println!("[PTLAB] === ArceOS RISC-V64 Sv39 PageTable System Test ===");
 +    test_hw_sv39_mmu();
 +    test_empty_pt_retention();
 +    test_tlb_flusher_metrics();

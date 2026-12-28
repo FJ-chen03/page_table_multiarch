@@ -1,0 +1,113 @@
+
+OpenSBI v1.9
+   ____                    _____ ____ _____
+  / __ \                  / ____|  _ \_   _|
+ | |  | |_ __   ___ _ __ | (___ | |_) || |
+ | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+ | |__| | |_) |  __/ | | |____) | |_) || |_
+  \____/| .__/ \___|_| |_|_____/|____/_____|
+        | |
+        |_|
+
+Platform Name               : riscv-virtio,qemu
+Platform Features           : medeleg
+Platform HART Count         : 1
+Platform HART Protection    : pmp
+Platform IPI Device         : aclint-mswi
+Platform Timer Device       : aclint-mtimer @ 10000000Hz
+Platform Console Device     : uart8250
+Platform HSM Device         : ---
+Platform PMU Device         : ---
+Platform Reboot Device      : ---
+Platform Shutdown Device    : ---
+Platform Suspend Device     : ---
+Platform CPPC Device        : ---
+Firmware Base               : 0x80000000
+Firmware Size               : 321 KB
+Firmware RW Offset          : 0x40000
+Firmware RW Size            : 65 KB
+Firmware Heap Offset        : 0x47000
+Firmware Heap Size          : 37 KB (total), 0 KB (reserved), 11 KB (used), 24 KB (free)
+Firmware Scratch Size       : 4096 B (total), 496 B (used), 3600 B (free)
+Runtime SBI Version         : 3.0
+Standard SBI Extensions     : ipi,pmu,sse,hsm,rfnc,fwft,time,base,legacy,dbcn
+Experimental SBI Extensions : none
+
+Domain0 Name                : root
+Domain0 Boot HART           : 0
+Domain0 HARTs               : 0x0*
+Domain0 Region00            : 0x0000000080040000-0x000000008005ffff M: (F,R,W) S/U: ()
+Domain0 Region01            : 0x0000000080000000-0x000000008003ffff M: (F,R,X) S/U: ()
+Domain0 Region02            : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
+Domain0 Region03            : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
+Domain0 Region04            : 0x000000000c000000-0x000000000fffffff M: (I,R,W) S/U: (R,W)
+Domain0 Region05            : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
+Domain0 Next Address        : 0x0000000080200000
+Domain0 Next Arg1           : 0x0000000082200000
+Domain0 Next Mode           : S-mode
+Domain0 SysReset            : yes
+Domain0 SysSuspend          : yes
+
+Boot HART ID                : 0
+Boot HART Domain            : root
+Boot HART Priv Version      : v1.10
+Boot HART Base ISA          : rv64imafdc
+Boot HART ISA Extensions    : none
+Boot HART PMP Count         : 16
+Boot HART PMP Granularity   : 2 bits
+Boot HART PMP Address Bits  : 54
+Boot HART MHPM Info         : 0 (0x00000000)
+Boot HART Debug Triggers    : 0 triggers
+Boot HART MIDELEG           : 0x0000000000000222
+Boot HART MEDELEG           : 0x000000000000b109
+
+       d8888                            .d88888b.   .d8888b.
+      d88888                           d88P" "Y88b d88P  Y88b
+     d88P888                           888     888 Y88b.
+    d88P 888 888d888  .d8888b  .d88b.  888     888  "Y888b.
+   d88P  888 888P"   d88P"    d8P  Y8b 888     888     "Y88b.
+  d88P   888 888     888      88888888 888     888       "888
+ d8888888888 888     Y88b.    Y8b.     Y88b. .d88P Y88b  d88P
+d88P     888 888      "Y8888P  "Y8888   "Y88888P"   "Y8888P"
+
+arch = riscv64
+platform = riscv64-qemu-virt
+target = riscv64gc-unknown-none-elf
+build_mode = release
+log_level = info
+
+[  0.032321 0 axruntime:134] Logging is enabled.
+[  0.033120 0 axruntime:135] Primary CPU 0 started, arg = 0x82200000.
+[  0.033824 0 axruntime:138] Found physcial memory regions:
+[  0.034119 0 axruntime:140]   [PA:0x101000, PA:0x102000) mmio (READ | WRITE | DEVICE | RESERVED)
+[  0.034541 0 axruntime:140]   [PA:0xc000000, PA:0xc210000) mmio (READ | WRITE | DEVICE | RESERVED)
+[  0.034854 0 axruntime:140]   [PA:0x10000000, PA:0x10001000) mmio (READ | WRITE | DEVICE | RESERVED)
+[  0.035166 0 axruntime:140]   [PA:0x10001000, PA:0x10009000) mmio (READ | WRITE | DEVICE | RESERVED)
+[  0.035529 0 axruntime:140]   [PA:0x30000000, PA:0x40000000) mmio (READ | WRITE | DEVICE | RESERVED)
+[  0.035943 0 axruntime:140]   [PA:0x40000000, PA:0x80000000) mmio (READ | WRITE | DEVICE | RESERVED)
+[  0.036456 0 axruntime:140]   [PA:0x80200000, PA:0x80214000) .text (READ | EXECUTE | RESERVED)
+[  0.037115 0 axruntime:140]   [PA:0x80214000, PA:0x8021b000) .rodata (READ | RESERVED)
+[  0.038100 0 axruntime:140]   [PA:0x8021b000, PA:0x8021e000) .data .tdata .tbss .percpu (READ | WRITE | RESERVED)
+[  0.039947 0 axruntime:140]   [PA:0x8021e000, PA:0x8025e000) boot stack (READ | WRITE | RESERVED)
+[  0.040434 0 axruntime:140]   [PA:0x8025e000, PA:0x80264000) .bss (READ | WRITE | RESERVED)
+[  0.040894 0 axruntime:140]   [PA:0x80264000, PA:0x88000000) free memory (READ | WRITE | FREE)
+[  0.041391 0 axruntime:215] Initialize global memory allocator...
+[  0.041829 0 axruntime:216]   use TLSF allocator.
+[  0.043446 0 axmm:103] Initialize virtual memory management...
+[  0.084703 0 axruntime:155] Initialize platform devices...
+smp = 1
+[  0.085213 0 axruntime:193] Primary CPU 0 init OK.
+[PTLAB] === ArceOS RISC-V64 Sv39 PageTable System Test ===
+[PTLAB] test_hw_sv39_mmu: PASS (4K map/remap+sfence.vma + 2M huge RW + 2M->4K split/protect/unmap)
+[PTLAB] test_empty_pt_retention: rounds=64 live_after_unmap=1 allocs=129 deallocs_before_drop=128 live_after_drop=0
+[PTLAB] tlb_repeat_same_page(40): single=1 full=0 time_ns=369200
+[PTLAB] tlb_contig_pages(16): map(single=16,full=0) unmap(single=16,full=0) total_ns=653800
+[PTLAB] tlb_contig_pages(32): map(single=32,full=0) unmap(single=32,full=0) total_ns=407700
+[PTLAB] tlb_contig_pages(33): map(single=0,full=1) unmap(single=0,full=1) total_ns=302200
+[PTLAB] tlb_contig_pages(64): map(single=0,full=1) unmap(single=0,full=1) total_ns=292800
+[PTLAB] tlb_threshold_sweep(pages=48,threshold=16): map(single=0,full=1) unmap(single=0,full=1) total_ns=415900
+[PTLAB] tlb_threshold_sweep(pages=48,threshold=32): map(single=0,full=1) unmap(single=0,full=1) total_ns=386000
+[PTLAB] tlb_threshold_sweep(pages=48,threshold=64): map(single=48,full=0) unmap(single=48,full=0) total_ns=582500
+[PTLAB] PTLAB PASS
+[  0.098290 0 axplat_riscv64_qemu_virt::power:28] Shutting down...
+[  0.098716 0 axplat_riscv64_qemu_virt::power:30] It should shutdown!

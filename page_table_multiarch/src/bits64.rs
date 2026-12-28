@@ -1,11 +1,10 @@
 use core::{marker::PhantomData, ops::Deref};
 
-use arrayvec::ArrayVec;
 use memory_addr::{MemoryAddr, PAGE_SIZE_4K, PhysAddr};
 
 use crate::{
     GenericPTE, MappingFlags, PageSize, PagingError, PagingHandler, PagingMetaData, PagingResult,
-    TlbFlusher,
+    TlbFlushPlan, TlbFlusher,
 };
 
 const ENTRY_COUNT: usize = 512;
@@ -103,6 +102,17 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
     /// The TLB will be flushed automatically when the cursor is dropped.
     pub fn cursor(&mut self) -> PageTable64Cursor<'_, M, PTE, H> {
         PageTable64Cursor::new(self)
+    }
+
+    /// Gets a cursor to modify the page table with a custom single-page TLB
+    /// flush `threshold`.
+    ///
+    /// The TLB will be flushed automatically when the cursor is dropped.
+    pub fn cursor_with_flush_threshold(
+        &mut self,
+        threshold: usize,
+    ) -> PageTable64Cursor<'_, M, PTE, H> {
+        PageTable64Cursor::with_flush_threshold(self, threshold)
     }
 }
 
@@ -528,24 +538,52 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
     fn new(inner: &'a mut PageTable64<M, PTE, H>) -> Self {
         Self {
             inner,
-            flusher: TlbFlusher::None,
+            flusher: TlbFlusher::new(),
         }
     }
 
-    fn push(&mut self, vaddr: M::VirtAddr) {
-        match self.flusher {
-            TlbFlusher::None => {
-                let mut arr = ArrayVec::new();
-                arr.push(vaddr);
-                self.flusher = TlbFlusher::Array(arr);
-            }
-            TlbFlusher::Array(ref mut arr) => {
-                if arr.try_push(vaddr).is_err() {
-                    self.flusher = TlbFlusher::Full;
-                }
-            }
-            TlbFlusher::Full => {}
+    fn with_flush_threshold(inner: &'a mut PageTable64<M, PTE, H>, threshold: usize) -> Self {
+        Self {
+            inner,
+            flusher: TlbFlusher::with_threshold(threshold),
         }
+    }
+
+    /// Returns the current pending TLB invalidation plan.
+    #[inline]
+    pub fn flush_plan(&self) -> TlbFlushPlan<'_, M::VirtAddr> {
+        self.flusher.plan()
+    }
+
+    /// Returns the single-page TLB flush threshold used by this cursor.
+    #[inline]
+    pub const fn flush_threshold(&self) -> usize {
+        self.flusher.threshold()
+    }
+
+    /// Updates the single-page TLB flush threshold used by this cursor.
+    #[inline]
+    pub fn set_flush_threshold(&mut self, threshold: usize) {
+        self.flusher.set_threshold(threshold);
+    }
+
+    /// Executes the pending TLB invalidation plan using `flush_fn` and resets
+    /// the pending state.
+    ///
+    /// Unlike [`Self::flush`], this invokes `flush_fn` unconditionally on all
+    /// targets, making it suitable for host-side testing and custom flush
+    /// hooks.
+    #[inline]
+    pub fn flush_with<F>(&mut self, flush_fn: F)
+    where
+        F: FnMut(Option<M::VirtAddr>),
+    {
+        self.flusher.flush_with(flush_fn);
+    }
+
+    #[inline]
+    fn push(&mut self, vaddr: M::VirtAddr, page_size: PageSize) {
+        self.flusher.push(vaddr, page_size);
     }
 
     /// Maps a virtual page to a physical frame with the given `page_size`
@@ -572,7 +610,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             return Err(PagingError::AlreadyMapped);
         }
         *entry = GenericPTE::new_page(target.align_down(page_size), flags, page_size.is_huge());
-        self.push(vaddr);
+        self.push(vaddr, page_size);
         Ok(())
     }
 
@@ -592,7 +630,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         let (entry, size) = self.inner.get_entry_mut(vaddr)?;
         entry.set_paddr(paddr);
         entry.set_flags(flags, size.is_huge());
-        self.push(vaddr);
+        self.push(vaddr, size);
         Ok(size)
     }
 
@@ -608,7 +646,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             return Err(PagingError::NotMapped);
         }
         entry.set_flags(flags, size.is_huge());
-        self.push(vaddr);
+        self.push(vaddr, size);
         Ok(size)
     }
 
@@ -624,7 +662,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         vaddr: M::VirtAddr,
     ) -> PagingResult<(PhysAddr, MappingFlags, PageSize)> {
         let res = self.inner.unmap_entry(vaddr)?;
-        self.push(vaddr);
+        self.push(vaddr, res.2);
         Ok(res)
     }
 
@@ -739,8 +777,7 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                         .inspect_err(|e| {
                             error!("failed to split huge page: {vaddr_usize:#x?}, {e:?}")
                         })?;
-                    let aligned_va = (vaddr_usize & !(cur_size as usize - 1)).into();
-                    self.push(aligned_va);
+                    self.push(vaddr, cur_size);
                 }
             }
 
@@ -801,15 +838,14 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
                                             "failed to split huge page: {vaddr_usize:#x?}, {e:?}"
                                         )
                                     })?;
-                                let aligned_va = (vaddr_usize & !(cur_size as usize - 1)).into();
-                                self.push(aligned_va);
+                                self.push(vaddr, cur_size);
                             }
                         }
 
                         let (entry, page_size) = self.inner.get_entry_mut(vaddr)?;
                         if entry.is_present() {
                             entry.set_flags(flags, page_size.is_huge());
-                            self.push(vaddr);
+                            self.push(vaddr, page_size);
                         }
                         assert!(page_size.is_aligned(vaddr_usize));
                         assert!(page_size as usize <= size);
@@ -857,24 +893,12 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
             }
             *entry = src_table[i];
         }
-        self.flusher = TlbFlusher::Full;
+        self.flusher.mark_full();
     }
 
     /// Flushes the TLB according to the recorded flush requests.
     pub fn flush(&mut self) {
-        #[cfg(target_os = "none")]
-        match &self.flusher {
-            TlbFlusher::None => {}
-            TlbFlusher::Array(addrs) => {
-                for vaddr in addrs.iter() {
-                    M::flush_tlb(Some(*vaddr));
-                }
-            }
-            TlbFlusher::Full => {
-                M::flush_tlb(None);
-            }
-        }
-        self.flusher = TlbFlusher::None;
+        self.flusher.flush();
     }
 }
 
