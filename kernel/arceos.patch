@@ -1,0 +1,313 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 650f618..bdb1757 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -30,8 +30,13 @@ members = [
+     "examples/httpclient",
+     "examples/httpserver",
+     "examples/shell",
++    "examples/ptlab",
+ ]
+ 
++[patch.crates-io]
++page_table_multiarch = { path = "../page_table_multiarch/page_table_multiarch" }
++page_table_entry = { path = "../page_table_multiarch/page_table_entry" }
++
+ [workspace.package]
+ version = "0.2.0"
+ edition = "2024"
+diff --git a/examples/ptlab/Cargo.toml b/examples/ptlab/Cargo.toml
+new file mode 100644
+index 0000000..c653732
+--- /dev/null
++++ b/examples/ptlab/Cargo.toml
+@@ -0,0 +1,15 @@
++[package]
++name = "arceos-ptlab"
++version = "0.1.0"
++edition.workspace = true
++authors = ["FJ-chen03"]
++
++[dependencies]
++axstd = { workspace = true, features = ["paging", "defplat"] }
++axhal = { workspace = true, features = ["paging"] }
++axmm = { workspace = true }
++axconfig = { workspace = true }
++memory_addr = "0.4"
++page_table_entry = "0.6"
++page_table_multiarch = { version = "0.6", features = ["copy-from"] }
++riscv = { version = "0.16", default-features = false }
+diff --git a/examples/ptlab/src/main.rs b/examples/ptlab/src/main.rs
+new file mode 100644
+index 0000000..ec80b54
+--- /dev/null
++++ b/examples/ptlab/src/main.rs
+@@ -0,0 +1,268 @@
++#![no_std]
++#![no_main]
++
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++use axhal::mem::{PAGE_SIZE_4K, phys_to_virt};
++use axhal::paging::{MappingFlags, PageSize, PageTable, PagingHandlerImpl};
++use axstd::println;
++use memory_addr::{PhysAddr, VirtAddr};
++use page_table_entry::riscv::Rv64PTE;
++use page_table_multiarch::{PageTable64, PagingHandler, PagingMetaData};
++
++static LIVE_FRAMES: AtomicUsize = AtomicUsize::new(0);
++static ALLOC_FRAMES: AtomicUsize = AtomicUsize::new(0);
++static DEALLOC_FRAMES: AtomicUsize = AtomicUsize::new(0);
++static SINGLE_FLUSHES: AtomicUsize = AtomicUsize::new(0);
++static FULL_FLUSHES: AtomicUsize = AtomicUsize::new(0);
++
++fn reset_counters() {
++    LIVE_FRAMES.store(0, Ordering::Relaxed);
++    ALLOC_FRAMES.store(0, Ordering::Relaxed);
++    DEALLOC_FRAMES.store(0, Ordering::Relaxed);
++    SINGLE_FLUSHES.store(0, Ordering::Relaxed);
++    FULL_FLUSHES.store(0, Ordering::Relaxed);
++}
++
++fn reset_flush_counters() {
++    SINGLE_FLUSHES.store(0, Ordering::Relaxed);
++    FULL_FLUSHES.store(0, Ordering::Relaxed);
++}
++
++struct CountingSv39Meta;
++
++impl PagingMetaData for CountingSv39Meta {
++    const LEVELS: usize = 3;
++    const PA_MAX_BITS: usize = 56;
++    const VA_MAX_BITS: usize = 39;
++    type VirtAddr = VirtAddr;
++
++    #[inline]
++    fn flush_tlb(vaddr: Option<Self::VirtAddr>) {
++        if let Some(va) = vaddr {
++            SINGLE_FLUSHES.fetch_add(1, Ordering::Relaxed);
++            riscv::asm::sfence_vma(0, va.as_usize());
++        } else {
++            FULL_FLUSHES.fetch_add(1, Ordering::Relaxed);
++            riscv::asm::sfence_vma_all();
++        }
++    }
++}
++
++struct CountingPagingHandler;
++
++impl PagingHandler for CountingPagingHandler {
++    fn alloc_frames(num: usize, align: usize) -> Option<PhysAddr> {
++        let pa = PagingHandlerImpl::alloc_frames(num, align)?;
++        LIVE_FRAMES.fetch_add(num, Ordering::Relaxed);
++        ALLOC_FRAMES.fetch_add(num, Ordering::Relaxed);
++        Some(pa)
++    }
++
++    fn dealloc_frames(paddr: PhysAddr, num: usize) {
++        LIVE_FRAMES.fetch_sub(num, Ordering::Relaxed);
++        DEALLOC_FRAMES.fetch_add(num, Ordering::Relaxed);
++        PagingHandlerImpl::dealloc_frames(paddr, num);
++    }
++
++    #[inline]
++    fn phys_to_virt(paddr: PhysAddr) -> VirtAddr {
++        PagingHandlerImpl::phys_to_virt(paddr)
++    }
++}
++
++/// Test A: Real Sv39 hardware MMU mapping, satp switch, read/write, remap + sfence.vma,
++/// and 2M huge page access.
++fn test_hw_sv39_mmu() {
++    let rw = MappingFlags::READ | MappingFlags::WRITE;
++    let frame_a = PagingHandlerImpl::alloc_frame().expect("alloc frame_a");
++    let frame_b = PagingHandlerImpl::alloc_frame().expect("alloc frame_b");
++    let huge_pa = PagingHandlerImpl::alloc_frames(512, PageSize::Size2M as usize)
++        .expect("alloc 2M aligned frames");
++
++    unsafe {
++        core::ptr::write_bytes(phys_to_virt(frame_a).as_mut_ptr(), 0, PAGE_SIZE_4K);
++        core::ptr::write_bytes(phys_to_virt(frame_b).as_mut_ptr(), 0, PAGE_SIZE_4K);
++        core::ptr::write_bytes(
++            phys_to_virt(huge_pa).as_mut_ptr(),
++            0,
++            PageSize::Size2M as usize,
++        );
++    }
++
++    let kernel_root = axmm::kernel_page_table_root();
++    let mut pt = PageTable::try_new().expect("create test PageTable");
++    {
++        let kaspace = axmm::kernel_aspace().lock();
++        pt.cursor().copy_from(
++            kaspace.page_table(),
++            VirtAddr::from_usize(axconfig::plat::KERNEL_ASPACE_BASE),
++            axconfig::plat::KERNEL_ASPACE_SIZE,
++        );
++    }
++
++    let test_va = VirtAddr::from_usize(0x0000_0010_0000);
++    let huge_va = VirtAddr::from_usize(0x0000_0020_0000);
++    {
++        let mut cursor = pt.cursor();
++        cursor
++            .map(test_va, frame_a, PageSize::Size4K, rw)
++            .expect("map 4K");
++        cursor
++            .map(huge_va, huge_pa, PageSize::Size2M, rw)
++            .expect("map 2M");
++    }
++
++    // Switch satp to our test page table (with shared kernel high half).
++    unsafe { axhal::asm::write_kernel_page_table(pt.root_paddr()) };
++
++    // 1. Write through 4K VA -> verify visible at frame_a physical memory.
++    let magic_a: u64 = 0x1122_3344_5566_7788;
++    unsafe {
++        (test_va.as_usize() as *mut u64).write_volatile(magic_a);
++        let direct_a = (phys_to_virt(frame_a).as_usize() as *const u64).read_volatile();
++        assert_eq!(direct_a, magic_a, "4K mapping write mismatch");
++    }
++
++    // 2. Remap test_va -> frame_b; cursor Drop triggers hardware sfence.vma.
++    {
++        let mut cursor = pt.cursor();
++        cursor
++            .remap(test_va, frame_b, rw)
++            .expect("remap 4K -> frame_b");
++    }
++    let magic_b: u64 = 0xdead_beef_cafe_babe;
++    unsafe {
++        (test_va.as_usize() as *mut u64).write_volatile(magic_b);
++        let direct_a = (phys_to_virt(frame_a).as_usize() as *const u64).read_volatile();
++        let direct_b = (phys_to_virt(frame_b).as_usize() as *const u64).read_volatile();
++        assert_eq!(direct_a, magic_a, "stale TLB wrote into frame_a!");
++        assert_eq!(direct_b, magic_b, "remapped write did not reach frame_b!");
++    }
++
++    // 3. Verify 2M huge page access at head, middle, and tail offsets.
++    let offsets = [0usize, 0x10_1000, PageSize::Size2M as usize - 8];
++    for (idx, off) in offsets.iter().enumerate() {
++        let val = 0xabcd_0000_0000_0000u64 | (idx as u64 + 1);
++        unsafe {
++            ((huge_va.as_usize() + off) as *mut u64).write_volatile(val);
++            let direct = ((phys_to_virt(huge_pa).as_usize() + off) as *const u64).read_volatile();
++            assert_eq!(direct, val, "2M huge page access mismatch at offset");
++        }
++    }
++
++    // Restore kernel page table before dropping test pt and freeing test frames.
++    unsafe { axhal::asm::write_kernel_page_table(kernel_root) };
++    drop(pt);
++    PagingHandlerImpl::dealloc_frame(frame_a);
++    PagingHandlerImpl::dealloc_frame(frame_b);
++    PagingHandlerImpl::dealloc_frames(huge_pa, 512);
++
++    println!("[PTLAB] test_hw_sv39_mmu: PASS (4K map/remap+sfence.vma + 2M huge RW)");
++}
++
++/// Test B: Quantify intermediate page table frame retention under sparse map/unmap.
++fn test_empty_pt_retention() {
++    reset_counters();
++    let rw = MappingFlags::READ | MappingFlags::WRITE;
++    let rounds = 64usize;
++    let mut pt = PageTable64::<CountingSv39Meta, Rv64PTE, CountingPagingHandler>::try_new()
++        .expect("try_new");
++
++    for i in 0..rounds {
++        let va = VirtAddr::from_usize((i + 1) * (PageSize::Size2M as usize));
++        let pa = PhysAddr::from_usize(0x8000_0000 + i * PAGE_SIZE_4K);
++        let mut cursor = pt.cursor();
++        cursor.map(va, pa, PageSize::Size4K, rw).unwrap();
++        cursor.unmap(va).unwrap();
++    }
++
++    let live_after = LIVE_FRAMES.load(Ordering::Relaxed);
++    let allocs = ALLOC_FRAMES.load(Ordering::Relaxed);
++    let deallocs = DEALLOC_FRAMES.load(Ordering::Relaxed);
++    drop(pt);
++    let live_final = LIVE_FRAMES.load(Ordering::Relaxed);
++    assert_eq!(live_final, 0);
++
++    println!(
++        "[PTLAB] test_empty_pt_retention: rounds={} live_after_unmap={} allocs={} deallocs_before_drop={} live_after_drop={}",
++        rounds, live_after, allocs, deallocs, live_final
++    );
++}
++
++/// Test C: Measure real bare-metal TlbFlusher single/full sfence.vma counts and latency.
++fn test_tlb_flusher_metrics() {
++    reset_counters();
++    let rw = MappingFlags::READ | MappingFlags::WRITE;
++    let ro = MappingFlags::READ;
++    let mut pt = PageTable64::<CountingSv39Meta, Rv64PTE, CountingPagingHandler>::try_new()
++        .expect("try_new");
++
++    // 1. Repeated protect on the same 4K page (40 times in one cursor).
++    let va0 = VirtAddr::from_usize(0x0010_0000);
++    pt.cursor()
++        .map(va0, PhysAddr::from_usize(0x8100_0000), PageSize::Size4K, rw)
++        .unwrap();
++    reset_flush_counters();
++    let t0 = axhal::time::monotonic_time_nanos();
++    {
++        let mut cursor = pt.cursor();
++        for i in 0..40 {
++            cursor.protect(va0, if i % 2 == 0 { ro } else { rw }).unwrap();
++        }
++    }
++    let dt_repeat = axhal::time::monotonic_time_nanos() - t0;
++    println!(
++        "[PTLAB] tlb_repeat_same_page(40): single={} full={} time_ns={}",
++        SINGLE_FLUSHES.load(Ordering::Relaxed),
++        FULL_FLUSHES.load(Ordering::Relaxed),
++        dt_repeat
++    );
++
++    // 2. Contiguous map_region + unmap_region for different page counts.
++    for &pages in &[16usize, 32, 33, 64] {
++        let base = VirtAddr::from_usize(0x0100_0000);
++        let size = pages * PAGE_SIZE_4K;
++        reset_flush_counters();
++        let t1 = axhal::time::monotonic_time_nanos();
++        {
++            let mut cursor = pt.cursor();
++            cursor
++                .map_region(
++                    base,
++                    |va| PhysAddr::from_usize(0x8200_0000 + (va.as_usize() - base.as_usize())),
++                    size,
++                    rw,
++                    false,
++                )
++                .unwrap();
++        }
++        let map_single = SINGLE_FLUSHES.load(Ordering::Relaxed);
++        let map_full = FULL_FLUSHES.load(Ordering::Relaxed);
++
++        reset_flush_counters();
++        {
++            let mut cursor = pt.cursor();
++            cursor.unmap_region(base, size).unwrap();
++        }
++        let dt_region = axhal::time::monotonic_time_nanos() - t1;
++        let unmap_single = SINGLE_FLUSHES.load(Ordering::Relaxed);
++        let unmap_full = FULL_FLUSHES.load(Ordering::Relaxed);
++        println!(
++            "[PTLAB] tlb_contig_pages({}): map(single={},full={}) unmap(single={},full={}) total_ns={}",
++            pages, map_single, map_full, unmap_single, unmap_full, dt_region
++        );
++    }
++
++    drop(pt);
++    assert_eq!(LIVE_FRAMES.load(Ordering::Relaxed), 0);
++}
++
++#[unsafe(no_mangle)]
++fn main() {
++    println!("[PTLAB] === ArceOS RISC-V64 Sv39 PageTable System Test (baseline) ===");
++    test_hw_sv39_mmu();
++    test_empty_pt_retention();
++    test_tlb_flusher_metrics();
++    println!("[PTLAB] PTLAB PASS");
++}
