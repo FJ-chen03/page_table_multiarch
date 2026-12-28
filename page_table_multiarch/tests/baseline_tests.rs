@@ -819,7 +819,7 @@ fn test_fixed_aarch64_protect_unmapped_ignored() -> PagingResult {
 }
 
 #[test]
-fn test_baseline_defect_empty_intermediate_tables_leaked_until_drop() -> PagingResult {
+fn test_fixed_empty_intermediate_tables_reclaimed() -> PagingResult {
     reset_stats();
     let mut pt =
         PageTable64::<Mock4LevelMeta, MockRvPte, StatPagingHandler<Mock4LevelMeta>>::try_new()?;
@@ -835,13 +835,12 @@ fn test_baseline_defect_empty_intermediate_tables_leaked_until_drop() -> PagingR
         cursor.unmap(va)?;
     }
 
-    // All mappings are gone, yet intermediate page tables were never reclaimed:
-    // 1 root (p4) + 1 p3 + 1 p2 + 64 p1 tables = 67 live frames, 0 deallocs!
-    assert_eq!(total_deallocs(), 0);
-    assert_eq!(live_frames(), 1 + 1 + 1 + rounds);
-    assert_eq!(total_allocs(), 1 + 1 + 1 + rounds);
+    // All empty intermediate tables (p1, p2, p3) are reclaimed back to 1 root
+    // frame!
+    assert_eq!(live_frames(), 1);
+    assert_eq!(total_allocs(), 1 + rounds * 3);
+    assert_eq!(total_deallocs(), rounds * 3);
 
-    // Only dropping the entire PageTable64 finally reclaims those frames.
     drop(pt);
     assert_eq!(live_frames(), 0);
     Ok(())

@@ -322,6 +322,93 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
         }
     }
 
+    fn is_table_empty(&self, table_paddr: PhysAddr, hint_idx: usize) -> bool {
+        let table = self.table_of(table_paddr);
+        // Fast path for sequential ascending/descending unmaps: check adjacent
+        // slots first so non-empty tables reject in O(1).
+        let next_idx = (hint_idx + 1) & (ENTRY_COUNT - 1);
+        let prev_idx = (hint_idx + ENTRY_COUNT - 1) & (ENTRY_COUNT - 1);
+        if !table[next_idx].is_unused() || !table[prev_idx].is_unused() {
+            return false;
+        }
+        table.iter().all(GenericPTE::is_unused)
+    }
+
+    /// Unmaps the leaf entry covering `vaddr` and reclaims any intermediate
+    /// page tables that become completely empty, walking bottom-up toward root.
+    fn unmap_entry(
+        &mut self,
+        vaddr: M::VirtAddr,
+    ) -> PagingResult<(PhysAddr, MappingFlags, PageSize)> {
+        let vaddr_usize: usize = vaddr.into();
+        let zero = PhysAddr::from_usize(0);
+        // Each link is `(parent_table_paddr, parent_entry_idx,
+        // child_table_paddr)`.
+        let mut path = [(zero, 0usize, zero); 3];
+        let mut depth = 0usize;
+
+        let p3_paddr = if M::LEVELS == 3 {
+            self.root_paddr()
+        } else if M::LEVELS == 4 {
+            let p4_paddr = self.root_paddr();
+            let p4_idx = p4_index(vaddr_usize);
+            let p4e = self.table_of(p4_paddr)[p4_idx];
+            let next = self.next_table(&p4e).map(|_| p4e.paddr())?;
+            path[depth] = (p4_paddr, p4_idx, next);
+            depth += 1;
+            next
+        } else {
+            unreachable!()
+        };
+
+        let p3_idx = p3_index(vaddr_usize);
+        let (leaf_table_paddr, leaf_idx, size) = {
+            let p3e = self.table_of(p3_paddr)[p3_idx];
+            if p3e.is_present() && p3e.is_huge() {
+                (p3_paddr, p3_idx, PageSize::Size1G)
+            } else {
+                let p2_paddr = self.next_table(&p3e).map(|_| p3e.paddr())?;
+                path[depth] = (p3_paddr, p3_idx, p2_paddr);
+                depth += 1;
+
+                let p2_idx = p2_index(vaddr_usize);
+                let p2e = self.table_of(p2_paddr)[p2_idx];
+                if p2e.is_present() && p2e.is_huge() {
+                    (p2_paddr, p2_idx, PageSize::Size2M)
+                } else {
+                    let p1_paddr = self.next_table(&p2e).map(|_| p2e.paddr())?;
+                    path[depth] = (p2_paddr, p2_idx, p1_paddr);
+                    depth += 1;
+                    (p1_paddr, p1_index(vaddr_usize), PageSize::Size4K)
+                }
+            }
+        };
+
+        let leaf_entry = &mut self.table_of_mut(leaf_table_paddr)[leaf_idx];
+        if !leaf_entry.is_present() {
+            leaf_entry.clear();
+            return Err(PagingError::NotMapped);
+        }
+        let paddr = leaf_entry.paddr();
+        let flags = leaf_entry.flags();
+        leaf_entry.clear();
+
+        if !self.is_root_borrowed(vaddr_usize) {
+            let mut cleared_idx = leaf_idx;
+            for &(parent_paddr, parent_idx, child_paddr) in path[..depth].iter().rev() {
+                if self.is_table_empty(child_paddr, cleared_idx) {
+                    self.table_of_mut(parent_paddr)[parent_idx].clear();
+                    H::dealloc_frame(child_paddr);
+                    cleared_idx = parent_idx;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        Ok((paddr, flags, size))
+    }
+
     fn get_entry_mut_or_create(
         &mut self,
         vaddr: M::VirtAddr,
@@ -527,22 +614,18 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
 
     /// Unmaps the mapping starting at `vaddr`.
     ///
+    /// Empty intermediate page tables along the unmapped path are automatically
+    /// reclaimed (except under `copy-from` borrowed root slots).
+    ///
     /// Returns [`Err(PagingError::NotMapped)`](PagingError::NotMapped) if the
     /// mapping is not present.
     pub fn unmap(
         &mut self,
         vaddr: M::VirtAddr,
     ) -> PagingResult<(PhysAddr, MappingFlags, PageSize)> {
-        let (entry, size) = self.inner.get_entry_mut(vaddr)?;
-        if !entry.is_present() {
-            entry.clear();
-            return Err(PagingError::NotMapped);
-        }
-        let paddr = entry.paddr();
-        let flags = entry.flags();
-        entry.clear();
+        let res = self.inner.unmap_entry(vaddr)?;
         self.push(vaddr);
-        Ok((paddr, flags, size))
+        Ok(res)
     }
 
     /// Maps a contiguous virtual memory region to a contiguous physical memory
