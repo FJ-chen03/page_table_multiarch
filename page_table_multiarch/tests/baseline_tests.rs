@@ -730,81 +730,92 @@ fn test_copy_from_borrowed_entries_4level() -> PagingResult {
 // ============================================================================
 
 #[test]
-#[should_panic(expected = "assertion failed: page_size as usize <= size")]
-fn test_baseline_defect_unmap_huge_subrange_panics() {
+fn test_fixed_unmap_huge_subrange_splits() -> PagingResult {
     reset_stats();
     let mut pt =
-        PageTable64::<MockSv39Meta, MockRvPte, StatPagingHandler<MockSv39Meta>>::try_new().unwrap();
+        PageTable64::<MockSv39Meta, MockRvPte, StatPagingHandler<MockSv39Meta>>::try_new()?;
     let rw = MappingFlags::READ | MappingFlags::WRITE;
     let base = VirtAddr::from_usize(0x0020_0000);
-    let mut cursor = pt.cursor();
-    cursor
-        .map_region(
+    {
+        let mut cursor = pt.cursor();
+        cursor.map_region(
             base,
             |va| PhysAddr::from_usize(va.as_usize() + 0x8000_0000),
             PageSize::Size2M as usize,
             rw,
             true,
-        )
-        .unwrap();
-    // Attempting to unmap a single 4K page inside a 2M huge page panics on
-    // baseline.
-    let _ = cursor.unmap_region(base, PAGE_SIZE);
-}
-
-#[test]
-#[should_panic(expected = "assertion failed: page_size.is_aligned(vaddr_usize)")]
-fn test_baseline_defect_protect_huge_subrange_panics() {
-    reset_stats();
-    let mut pt =
-        PageTable64::<MockSv39Meta, MockRvPte, StatPagingHandler<MockSv39Meta>>::try_new().unwrap();
-    let rw = MappingFlags::READ | MappingFlags::WRITE;
-    let base = VirtAddr::from_usize(0x0020_0000);
-    let mut cursor = pt.cursor();
-    cursor
-        .map_region(
-            base,
-            |va| PhysAddr::from_usize(va.as_usize() + 0x8000_0000),
-            PageSize::Size2M as usize,
-            rw,
-            true,
-        )
-        .unwrap();
-    // Attempting to protect an interior 4K page inside a 2M huge page panics on
-    // baseline.
-    let _ = cursor.protect_region(
-        VirtAddr::from_usize(base.as_usize() + PAGE_SIZE),
-        PAGE_SIZE,
-        MappingFlags::READ,
+        )?;
+        cursor.unmap_region(base, PAGE_SIZE)?;
+    }
+    assert_eq!(pt.query(base), Err(PagingError::NotMapped));
+    assert_eq!(
+        pt.query(VirtAddr::from_usize(base.as_usize() + PAGE_SIZE)),
+        Ok((PhysAddr::from_usize(0x8020_1000), rw, PageSize::Size4K))
     );
+    drop(pt);
+    assert_eq!(live_frames(), 0);
+    Ok(())
 }
 
 #[test]
-#[should_panic(expected = "assertion failed: page_size as usize <= size")]
-fn test_baseline_defect_aarch64_protect_unmapped_panics() {
+fn test_fixed_protect_huge_subrange_splits() -> PagingResult {
     reset_stats();
     let mut pt =
-        PageTable64::<Mock4LevelMeta, MockA64Pte, StatPagingHandler<Mock4LevelMeta>>::try_new()
-            .unwrap();
-    // First allocate an L3 (p3) table via a mapping in slot 0, leaving other p3
-    // entries zeroed.
+        PageTable64::<MockSv39Meta, MockRvPte, StatPagingHandler<MockSv39Meta>>::try_new()?;
     let rw = MappingFlags::READ | MappingFlags::WRITE;
-    pt.cursor()
-        .map(
-            VirtAddr::from_usize(0x0000_1000),
-            PhysAddr::from_usize(0x8000_1000),
-            PageSize::Size4K,
+    let ro = MappingFlags::READ;
+    let base = VirtAddr::from_usize(0x0020_0000);
+    let target = VirtAddr::from_usize(base.as_usize() + PAGE_SIZE);
+    {
+        let mut cursor = pt.cursor();
+        cursor.map_region(
+            base,
+            |va| PhysAddr::from_usize(va.as_usize() + 0x8000_0000),
+            PageSize::Size2M as usize,
             rw,
-        )
-        .unwrap();
-    // On AArch64-style PTEs, a zero p3 entry has !NON_BLOCK (is_huge() ==
-    // true), causing protect_region on an unmapped 4K region to panic on
-    // baseline!
-    let _ = pt.cursor().protect_region(
+            true,
+        )?;
+        cursor.protect_region(target, PAGE_SIZE, ro)?;
+    }
+    assert_eq!(
+        pt.query(base),
+        Ok((PhysAddr::from_usize(0x8020_0000), rw, PageSize::Size4K))
+    );
+    assert_eq!(
+        pt.query(target),
+        Ok((PhysAddr::from_usize(0x8020_1000), ro, PageSize::Size4K))
+    );
+    drop(pt);
+    assert_eq!(live_frames(), 0);
+    Ok(())
+}
+
+#[test]
+fn test_fixed_aarch64_protect_unmapped_ignored() -> PagingResult {
+    reset_stats();
+    let mut pt =
+        PageTable64::<Mock4LevelMeta, MockA64Pte, StatPagingHandler<Mock4LevelMeta>>::try_new()?;
+    let rw = MappingFlags::READ | MappingFlags::WRITE;
+    pt.cursor().map(
+        VirtAddr::from_usize(0x0000_1000),
+        PhysAddr::from_usize(0x8000_1000),
+        PageSize::Size4K,
+        rw,
+    )?;
+    // On AArch64-style PTEs, zero p3 entries must not be misidentified as 1G
+    // huge pages.
+    pt.cursor().protect_region(
         VirtAddr::from_usize(0x4000_0000),
         PAGE_SIZE,
         MappingFlags::READ,
+    )?;
+    assert_eq!(
+        pt.query(VirtAddr::from_usize(0x4000_0000)),
+        Err(PagingError::NotMapped)
     );
+    drop(pt);
+    assert_eq!(live_frames(), 0);
+    Ok(())
 }
 
 #[test]

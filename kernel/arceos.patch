@@ -39,10 +39,10 @@ index 0000000..c653732
 +riscv = { version = "0.16", default-features = false }
 diff --git a/examples/ptlab/src/main.rs b/examples/ptlab/src/main.rs
 new file mode 100644
-index 0000000..ec80b54
+index 0000000..1aa2468
 --- /dev/null
 +++ b/examples/ptlab/src/main.rs
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,324 @@
 +#![no_std]
 +#![no_main]
 +
@@ -196,6 +196,60 @@ index 0000000..ec80b54
 +        }
 +    }
 +
++    // 4. M3.1: Split active 2M huge page on demand via protect_region & unmap_region.
++    let ro = MappingFlags::READ;
++    let ro_va = VirtAddr::from_usize(huge_va.as_usize() + PAGE_SIZE_4K);
++    let rw_va = VirtAddr::from_usize(huge_va.as_usize() + 2 * PAGE_SIZE_4K);
++    let hole_va = VirtAddr::from_usize(huge_va.as_usize() + 3 * PAGE_SIZE_4K);
++    unsafe {
++        (ro_va.as_usize() as *mut u64).write_volatile(0x55aa_0001);
++        (hole_va.as_usize() as *mut u64).write_volatile(0x55aa_0003);
++    }
++    {
++        let mut cursor = pt.cursor();
++        cursor
++            .protect_region(ro_va, PAGE_SIZE_4K, ro)
++            .expect("split 2M via protect_region");
++        cursor
++            .unmap_region(hole_va, PAGE_SIZE_4K)
++            .expect("unmap 4K hole after split");
++        cursor
++            .map(hole_va, frame_a, PageSize::Size4K, rw)
++            .expect("remap carved 4K hole to frame_a");
++    }
++    assert_eq!(
++        pt.query(ro_va).unwrap(),
++        (
++            PhysAddr::from_usize(huge_pa.as_usize() + PAGE_SIZE_4K),
++            ro,
++            PageSize::Size4K
++        )
++    );
++    assert_eq!(
++        pt.query(rw_va).unwrap(),
++        (
++            PhysAddr::from_usize(huge_pa.as_usize() + 2 * PAGE_SIZE_4K),
++            rw,
++            PageSize::Size4K
++        )
++    );
++    unsafe {
++        // Data written before splitting remains intact through the new 4K PTE.
++        assert_eq!((ro_va.as_usize() as *const u64).read_volatile(), 0x55aa_0001);
++        // Sibling writable 4K page works normally.
++        (rw_va.as_usize() as *mut u64).write_volatile(0x55aa_0002);
++        let direct_rw =
++            ((phys_to_virt(huge_pa).as_usize() + 2 * PAGE_SIZE_4K) as *const u64).read_volatile();
++        assert_eq!(direct_rw, 0x55aa_0002);
++        // Carved & remapped hole writes into frame_a, leaving huge_pa + 3*4K untouched.
++        (hole_va.as_usize() as *mut u64).write_volatile(0x9988_7766_5544_3322);
++        let direct_frame_a = (phys_to_virt(frame_a).as_usize() as *const u64).read_volatile();
++        let direct_old_hole =
++            ((phys_to_virt(huge_pa).as_usize() + 3 * PAGE_SIZE_4K) as *const u64).read_volatile();
++        assert_eq!(direct_frame_a, 0x9988_7766_5544_3322);
++        assert_eq!(direct_old_hole, 0x55aa_0003);
++    }
++
 +    // Restore kernel page table before dropping test pt and freeing test frames.
 +    unsafe { axhal::asm::write_kernel_page_table(kernel_root) };
 +    drop(pt);
@@ -203,7 +257,9 @@ index 0000000..ec80b54
 +    PagingHandlerImpl::dealloc_frame(frame_b);
 +    PagingHandlerImpl::dealloc_frames(huge_pa, 512);
 +
-+    println!("[PTLAB] test_hw_sv39_mmu: PASS (4K map/remap+sfence.vma + 2M huge RW)");
++    println!(
++        "[PTLAB] test_hw_sv39_mmu: PASS (4K map/remap+sfence.vma + 2M huge RW + 2M->4K split/protect/unmap)"
++    );
 +}
 +
 +/// Test B: Quantify intermediate page table frame retention under sparse map/unmap.

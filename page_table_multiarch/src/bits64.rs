@@ -170,13 +170,13 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             unreachable!()
         };
         let p3e = &p3[p3_index(vaddr)];
-        if p3e.is_huge() {
+        if p3e.is_present() && p3e.is_huge() {
             return Ok((p3e, PageSize::Size1G));
         }
 
         let p2 = self.next_table(p3e)?;
         let p2e = &p2[p2_index(vaddr)];
-        if p2e.is_huge() {
+        if p2e.is_present() && p2e.is_huge() {
             return Ok((p2e, PageSize::Size2M));
         }
 
@@ -197,19 +197,129 @@ impl<M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64<M, PTE, H
             unreachable!()
         };
         let p3e = &mut p3[p3_index(vaddr)];
-        if p3e.is_huge() {
+        if p3e.is_present() && p3e.is_huge() {
             return Ok((p3e, PageSize::Size1G));
         }
 
         let p2 = self.next_table_mut(p3e)?;
         let p2e = &mut p2[p2_index(vaddr)];
-        if p2e.is_huge() {
+        if p2e.is_present() && p2e.is_huge() {
             return Ok((p2e, PageSize::Size2M));
         }
 
         let p1 = self.next_table_mut(p2e)?;
         let p1e = &mut p1[p1_index(vaddr)];
         Ok((p1e, PageSize::Size4K))
+    }
+
+    #[inline]
+    fn is_root_borrowed(&self, _vaddr: usize) -> bool {
+        #[cfg(feature = "copy-from")]
+        {
+            let root_idx = if M::LEVELS == 3 {
+                p3_index(_vaddr)
+            } else if M::LEVELS == 4 {
+                p4_index(_vaddr)
+            } else {
+                unreachable!()
+            };
+            self.borrowed_entries.get(root_idx)
+        }
+        #[cfg(not(feature = "copy-from"))]
+        {
+            false
+        }
+    }
+
+    /// Splits a huge page mapping covering `vaddr` down to `target_size`
+    /// (`Size1G -> Size2M`, `Size2M -> Size4K`, or cascading `Size1G -> Size2M
+    /// -> Size4K`).
+    ///
+    /// All child tables are allocated and populated before replacing the parent
+    /// PTE so that `PagingError::NoMemory` leaves the original mapping intact.
+    fn split_huge_page(
+        &mut self,
+        vaddr: M::VirtAddr,
+        page_size: PageSize,
+        target_size: PageSize,
+    ) -> PagingResult {
+        let vaddr_usize: usize = vaddr.into();
+        if self.is_root_borrowed(vaddr_usize) {
+            return Err(PagingError::MappedToHugePage);
+        }
+
+        match (page_size, target_size) {
+            (PageSize::Size1G, PageSize::Size2M) | (PageSize::Size2M, PageSize::Size4K) => {
+                let (base_paddr, flags) = {
+                    let (entry, cur_size) = self.get_entry(vaddr)?;
+                    debug_assert!(entry.is_present() && entry.is_huge() && cur_size == page_size);
+                    (entry.paddr(), entry.flags())
+                };
+
+                let child_paddr = Self::alloc_table()?;
+                let child_table = self.table_of_mut(child_paddr);
+                let step = target_size as usize;
+                let child_is_huge = target_size.is_huge();
+                for (i, child_entry) in child_table.iter_mut().enumerate() {
+                    *child_entry =
+                        GenericPTE::new_page(base_paddr + i * step, flags, child_is_huge);
+                }
+
+                let (entry, _) = self.get_entry_mut(vaddr)?;
+                *entry = GenericPTE::new_table(child_paddr);
+                Ok(())
+            }
+            (PageSize::Size1G, PageSize::Size4K) => {
+                let (base_paddr, flags) = {
+                    let (entry, cur_size) = self.get_entry(vaddr)?;
+                    debug_assert!(
+                        entry.is_present() && entry.is_huge() && cur_size == PageSize::Size1G
+                    );
+                    (entry.paddr(), entry.flags())
+                };
+
+                // Allocate both intermediate tables up front so OOM leaves the
+                // 1G PTE untouched.
+                let p2_paddr = Self::alloc_table()?;
+                let p1_paddr = match Self::alloc_table() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        H::dealloc_frame(p2_paddr);
+                        return Err(e);
+                    }
+                };
+
+                let target_p2_idx = p2_index(vaddr_usize);
+                let target_2m_base = base_paddr + target_p2_idx * (PageSize::Size2M as usize);
+
+                let p1_table = self.table_of_mut(p1_paddr);
+                for (i, child_entry) in p1_table.iter_mut().enumerate() {
+                    *child_entry = GenericPTE::new_page(
+                        target_2m_base + i * (PageSize::Size4K as usize),
+                        flags,
+                        false,
+                    );
+                }
+
+                let p2_table = self.table_of_mut(p2_paddr);
+                for (i, child_entry) in p2_table.iter_mut().enumerate() {
+                    if i == target_p2_idx {
+                        *child_entry = GenericPTE::new_table(p1_paddr);
+                    } else {
+                        *child_entry = GenericPTE::new_page(
+                            base_paddr + i * (PageSize::Size2M as usize),
+                            flags,
+                            true,
+                        );
+                    }
+                }
+
+                let (entry, _) = self.get_entry_mut(vaddr)?;
+                *entry = GenericPTE::new_table(p2_paddr);
+                Ok(())
+            }
+            _ => unreachable!("invalid huge page split: {page_size:?} -> {target_size:?}"),
+        }
     }
 
     fn get_entry_mut_or_create(
@@ -497,14 +607,32 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         Ok(())
     }
 
+    fn target_split_size(vaddr_usize: usize, size: usize, page_size: PageSize) -> PageSize {
+        if page_size.is_aligned(vaddr_usize) && (page_size as usize) <= size {
+            return page_size;
+        }
+        if page_size == PageSize::Size1G
+            && PageSize::Size2M.is_aligned(vaddr_usize)
+            && size >= PageSize::Size2M as usize
+        {
+            PageSize::Size2M
+        } else {
+            PageSize::Size4K
+        }
+    }
+
     /// Unmaps a contiguous virtual memory region.
     ///
-    /// The region must be mapped before using [`Self::map_region`], or
-    /// unexpected behaviors may occur. It can deal with huge pages
-    /// automatically.
+    /// The virtual address and `size` must be aligned to 4K, otherwise it will
+    /// return [`Err(PagingError::NotAligned)`](PagingError::NotAligned). If a
+    /// subrange of a huge page is unmapped, the huge page is split on demand
+    /// (`1G -> 2M`, `2M -> 4K`).
     pub fn unmap_region(&mut self, vaddr: M::VirtAddr, size: usize) -> PagingResult {
         let mut vaddr_usize: usize = vaddr.into();
         let mut size = size;
+        if !PageSize::Size4K.is_aligned(vaddr_usize) || !PageSize::Size4K.is_aligned(size) {
+            return Err(PagingError::NotAligned);
+        }
         trace!(
             "unmap_region({:#x}) [{:#x}, {:#x})",
             self.root_paddr(),
@@ -513,6 +641,26 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         );
         while size > 0 {
             let vaddr = vaddr_usize.into();
+            let (is_present, cur_size) = match self.inner.get_entry(vaddr) {
+                Ok((entry, page_size)) => (entry.is_present(), page_size),
+                Err(e) => {
+                    error!("failed to unmap page: {vaddr_usize:#x?}, {e:?}");
+                    return Err(e);
+                }
+            };
+            if is_present && cur_size.is_huge() {
+                let target_size = Self::target_split_size(vaddr_usize, size, cur_size);
+                if target_size != cur_size {
+                    self.inner
+                        .split_huge_page(vaddr, cur_size, target_size)
+                        .inspect_err(|e| {
+                            error!("failed to split huge page: {vaddr_usize:#x?}, {e:?}")
+                        })?;
+                    let aligned_va = (vaddr_usize & !(cur_size as usize - 1)).into();
+                    self.push(aligned_va);
+                }
+            }
+
             let (_, _, page_size) = self
                 .unmap(vaddr)
                 .inspect_err(|e| error!("failed to unmap page: {vaddr_usize:#x?}, {e:?}"))?;
@@ -527,9 +675,10 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
 
     /// Updates mapping flags of a contiguous virtual memory region.
     ///
-    /// The region must be mapped before using [`Self::map_region`], or
-    /// unexpected behaviors may occur. It can deal with huge pages
-    /// automatically.
+    /// The virtual address and `size` must be aligned to 4K, otherwise it will
+    /// return [`Err(PagingError::NotAligned)`](PagingError::NotAligned). If a
+    /// subrange of a huge page has its flags modified, the huge page is split
+    /// on demand (`1G -> 2M`, `2M -> 4K`).
     pub fn protect_region(
         &mut self,
         vaddr: M::VirtAddr,
@@ -538,6 +687,9 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
     ) -> PagingResult {
         let mut vaddr_usize: usize = vaddr.into();
         let mut size = size;
+        if !PageSize::Size4K.is_aligned(vaddr_usize) || !PageSize::Size4K.is_aligned(size) {
+            return Err(PagingError::NotAligned);
+        }
         trace!(
             "protect_region({:#x}) [{:#x}, {:#x}) {:?}",
             self.root_paddr(),
@@ -547,27 +699,49 @@ impl<'a, M: PagingMetaData, PTE: GenericPTE, H: PagingHandler> PageTable64Cursor
         );
         while size > 0 {
             let vaddr = vaddr_usize.into();
-            let page_size = match self.inner.get_entry_mut(vaddr) {
-                Ok((entry, page_size)) => {
-                    if entry.is_present() {
-                        entry.set_flags(flags, page_size.is_huge());
-                        self.push(vaddr);
-                    }
-                    // ignore if not present
+            let step = match self.inner.get_entry(vaddr) {
+                Ok((entry, cur_size)) => {
+                    if !entry.is_present() {
+                        PageSize::Size4K as usize
+                    } else if cur_size.is_huge() && entry.flags() == flags {
+                        // Flags already match; skip without allocating split
+                        // tables.
+                        (cur_size as usize - cur_size.align_offset(vaddr_usize)).min(size)
+                    } else {
+                        if cur_size.is_huge() {
+                            let target_size = Self::target_split_size(vaddr_usize, size, cur_size);
+                            if target_size != cur_size {
+                                self.inner
+                                    .split_huge_page(vaddr, cur_size, target_size)
+                                    .inspect_err(|e| {
+                                        error!(
+                                            "failed to split huge page: {vaddr_usize:#x?}, {e:?}"
+                                        )
+                                    })?;
+                                let aligned_va = (vaddr_usize & !(cur_size as usize - 1)).into();
+                                self.push(aligned_va);
+                            }
+                        }
 
-                    page_size
+                        let (entry, page_size) = self.inner.get_entry_mut(vaddr)?;
+                        if entry.is_present() {
+                            entry.set_flags(flags, page_size.is_huge());
+                            self.push(vaddr);
+                        }
+                        assert!(page_size.is_aligned(vaddr_usize));
+                        assert!(page_size as usize <= size);
+                        page_size as usize
+                    }
                 }
-                Err(PagingError::NotMapped) => PageSize::Size4K,
+                Err(PagingError::NotMapped) => PageSize::Size4K as usize,
                 Err(e) => {
                     error!("failed to protect page: {vaddr_usize:#x?}, {e:?}");
                     return Err(e);
                 }
             };
 
-            assert!(page_size.is_aligned(vaddr_usize));
-            assert!(page_size as usize <= size);
-            vaddr_usize += page_size as usize;
-            size -= page_size as usize;
+            vaddr_usize += step;
+            size -= step;
         }
         Ok(())
     }
