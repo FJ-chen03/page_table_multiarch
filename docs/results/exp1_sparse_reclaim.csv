@@ -1,0 +1,11 @@
+pattern,rounds,baseline_live_frames,baseline_kib,improved_live_frames,improved_peak_frames,improved_allocs,improved_deallocs_before_drop,frame_reduction_pct,elapsed_us
+stride_2m,64,67,268,1,4,193,192,98.51,239
+stride_2m,256,259,1036,1,4,769,768,99.61,365
+stride_2m,1024,1029,4116,1,4,3073,3072,99.90,1334
+stride_2m,4096,4107,16428,1,4,12289,12288,99.98,5343
+stride_2m,8192,8211,32844,1,4,24577,24576,99.99,8586
+stride_1g,64,130,520,1,4,193,192,99.23,68
+stride_1g,256,514,2056,1,4,769,768,99.81,267
+stride_1g,1024,2052,8208,1,4,3073,3072,99.95,1075
+stride_1g,4096,8202,32808,1,4,12289,12288,99.99,4246
+stride_1g,8192,16402,65608,1,4,24577,24576,99.99,8489

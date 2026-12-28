@@ -12,5 +12,7 @@ git -C ../arceos-lab apply ../page_table_multiarch/kernel/arceos.patch
 
 # 2. 构建并运行（若 QEMU 内置 OpenSBI < v1.3 缺少 DBCN 扩展，可通过 OPENSBI_FW 指定较新的 fw_jump.bin）
 bash kernel/build.sh
-bash kernel/run.sh kernel/logs/baseline.log
+bash kernel/run.sh kernel/logs/improved.log
 ```
+
+`kernel/logs/` 目录归档了各里程碑的实测串口日志：`baseline.log`（基线）、`m31.log`（大页分裂）、`m32.log`（空表回收）、`m33.log`（TLB 刷新优化）以及 `improved.log`（最终版本）。
